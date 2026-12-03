@@ -1,10 +1,14 @@
 #include "ship/controller/controldevice/controller/mapping/sdl/SDLAxisDirectionToButtonMapping.h"
+#include <algorithm>
 #include <spdlog/spdlog.h>
+#include <libultraship/libultra/controller.h>
 #include "ship/utils/StringHelper.h"
 #include "ship/window/gui/IconsFontAwesome4.h"
 #include "ship/config/ConsoleVariable.h"
 #include "ship/Context.h"
 #include "ship/controller/controldeck/ControlDeck.h"
+#include "ship/controller/controldevice/controller/Controller.h"
+#include "ship/controller/controldevice/controller/ControllerStick.h"
 
 namespace Ship {
 SDLAxisDirectionToButtonMapping::SDLAxisDirectionToButtonMapping(uint8_t portIndex, CONTROLLERBUTTONS_T bitmask,
@@ -14,13 +18,28 @@ SDLAxisDirectionToButtonMapping::SDLAxisDirectionToButtonMapping(uint8_t portInd
       SDLAxisDirectionToAnyMapping(sdlControllerAxis, axisDirection) {
 }
 
+bool SDLAxisDirectionToButtonMapping::IsRightStickCButton() const {
+    return (mControllerAxis == SDL_CONTROLLER_AXIS_RIGHTX || mControllerAxis == SDL_CONTROLLER_AXIS_RIGHTY) &&
+           (mBitmask & (BTN_CUP | BTN_CDOWN | BTN_CLEFT | BTN_CRIGHT)) != 0;
+}
+
 void SDLAxisDirectionToButtonMapping::UpdatePad(CONTROLLERBUTTONS_T& padButtons) {
-    if (Context::GetRawInstance()->GetControlDeck()->GamepadGameInputBlocked()) {
+    auto* context = Context::GetRawInstance();
+    const auto deck = context->GetControlDeck();
+    if (deck->GamepadGameInputBlocked()) {
         return;
     }
 
     int32_t axisThresholdPercentage = 25;
-    if (AxisIsStick()) {
+    if (IsRightStickCButton()) {
+        // One raw sample decides the press. Using the larger threshold
+        // suppresses small reverse deflections without delaying real presses.
+        const auto threshold = context->GetConsoleVariables()->GetInteger(RightStickCButtonThresholdCVar,
+                                                                           DefaultRightStickCButtonThreshold);
+        const int32_t deadzone = deck->GetControllerByPort(mPortIndex)->GetRightStick()->GetDeadzonePercentage();
+        axisThresholdPercentage = std::clamp(std::max(threshold, deadzone), 0, 100);
+        if (axisThresholdPercentage == 100) return;
+    } else if (AxisIsStick()) {
         axisThresholdPercentage = Ship::Context::GetRawInstance()
                                       ->GetControlDeck()
                                       ->GetGlobalSDLDeviceSettings()

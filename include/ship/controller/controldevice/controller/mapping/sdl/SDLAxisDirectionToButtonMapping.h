@@ -3,6 +3,9 @@
 
 namespace Ship {
 
+inline constexpr char RightStickCButtonThresholdCVar[] = CVAR_PREFIX_CONTROLLERS ".RightStickCButtonThresholdPercentage";
+inline constexpr int32_t DefaultRightStickCButtonThreshold = 45;
+
 /**
  * @brief Maps an SDL gamepad axis direction to a virtual controller button.
  *
@@ -26,6 +29,8 @@ class SDLAxisDirectionToButtonMapping final : public ControllerButtonMapping, pu
      * @param padButtons Reference to the button bitfield to update.
      */
     void UpdatePad(CONTROLLERBUTTONS_T& padButtons) override;
+
+    bool IsRightStickCButton() const;
 
     /** @brief Returns the mapping type identifier. */
     int8_t GetMappingType() override;
