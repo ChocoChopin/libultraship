@@ -30,7 +30,10 @@
 #endif
 
 #if defined(ENABLE_DX11) || defined(ENABLE_DX12)
+#include <algorithm>
 #include <d3d11.h>
+#include <d3dcompiler.h>
+#include <wrl/client.h>
 #include <imgui_impl_dx11.h>
 #include <imgui_impl_win32.h>
 
@@ -39,6 +42,62 @@ IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARA
 #endif
 
 namespace Fast {
+
+#ifdef ENABLE_DX11
+struct GameScalingDX11 {
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> shader;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> parameters;
+    Microsoft::WRL::ComPtr<ID3D11SamplerState> sampler;
+    float sharpness = 4.0f;
+    float uploadedSharpness = 0.0f;
+
+    bool Init(ID3D11Device* device) {
+        // Themaister's public-domain RetroArch sharp-bilinear.glsl, manual prescale mode.
+        // https://github.com/libretro/glsl-shaders/blob/master/interpolation/shaders/sharp-bilinear.glsl
+        static constexpr char source[] = R"HLSL(
+            Texture2D imageTexture : register(t0);
+            SamplerState linearClamp : register(s0);
+            cbuffer ScalingParameters : register(b13) { float prescale; };
+
+            float4 main(float4 position : SV_POSITION, float4 color : COLOR0, float2 uv : TEXCOORD0) : SV_Target {
+                uint width, height;
+                imageTexture.GetDimensions(width, height);
+                float2 sourceSize = float2(width, height);
+                float2 texel = uv * sourceSize;
+                float2 centerDistance = frac(texel) - 0.5;
+                float regionRange = 0.5 - 0.5 / prescale;
+                float2 fraction = (centerDistance - clamp(centerDistance, -regionRange, regionRange)) * prescale + 0.5;
+                float2 sampleUV = (floor(texel) + fraction) / sourceSize;
+                return float4(imageTexture.Sample(linearClamp, sampleUV).rgb, 1.0) * color;
+            }
+        )HLSL";
+        HMODULE compiler = LoadLibraryW(L"D3DCompiler_47.dll");
+        if (!compiler) return false;
+        auto compile = reinterpret_cast<decltype(&D3DCompile)>(GetProcAddress(compiler, "D3DCompile"));
+        Microsoft::WRL::ComPtr<ID3DBlob> program;
+        const HRESULT result = compile ? compile(source, sizeof(source) - 1, "Sharp Bilinear", nullptr,
+            nullptr, "main", "ps_4_0", 0, 0, program.GetAddressOf(), nullptr) : E_FAIL;
+        FreeLibrary(compiler);
+        if (FAILED(result) || FAILED(device->CreatePixelShader(program->GetBufferPointer(), program->GetBufferSize(),
+                                                               nullptr, shader.GetAddressOf()))) return false;
+
+        D3D11_BUFFER_DESC buffer{};
+        buffer.ByteWidth = 16;
+        buffer.Usage = D3D11_USAGE_DEFAULT;
+        buffer.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        if (FAILED(device->CreateBuffer(&buffer, nullptr, parameters.GetAddressOf()))) return false;
+
+        D3D11_SAMPLER_DESC desc{};
+        desc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+        desc.AddressU = desc.AddressV = desc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        desc.ComparisonFunc = D3D11_COMPARISON_NEVER;
+        desc.MaxAnisotropy = 1;
+        desc.MaxLOD = D3D11_FLOAT32_MAX;
+        return SUCCEEDED(device->CreateSamplerState(&desc, sampler.GetAddressOf()));
+    }
+};
+#endif
+
 
 Fast3dGui::Fast3dGui() : Ship::Gui() {
 }
@@ -167,14 +226,13 @@ void Fast3dGui::ImGuiBackendInit() {
         case WindowBackend::FAST3D_DXGI_DX11: {
             auto* device = static_cast<ID3D11Device*>(mImpl.Dx11.Device);
             ImGui_ImplDX11_Init(device, static_cast<ID3D11DeviceContext*>(mImpl.Dx11.DeviceContext));
-            D3D11_SAMPLER_DESC desc{};
-            desc.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
-            desc.AddressU = desc.AddressV = desc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
-            desc.ComparisonFunc = D3D11_COMPARISON_NEVER;
-            desc.MaxAnisotropy = 1;
-            desc.MaxLOD = D3D11_FLOAT32_MAX;
-            ID3D11SamplerState* sampler = nullptr;
-            if (SUCCEEDED(device->CreateSamplerState(&desc, &sampler))) mGamePointSampler = sampler;
+            auto scaling = std::make_unique<GameScalingDX11>();
+            if (scaling->Init(device)) {
+                mGameScaling = scaling.release();
+                SPDLOG_INFO("Initialized DirectX 11 sharp bilinear output scaling");
+            } else {
+                SPDLOG_WARN("Could not initialize DirectX 11 sharp bilinear output scaling");
+            }
             break;
         }
 #endif
@@ -198,10 +256,8 @@ void Fast3dGui::ImGuiBackendShutdown() {
 #if defined(ENABLE_DX11) || defined(ENABLE_DX12)
         case WindowBackend::FAST3D_DXGI_DX11:
 #ifdef ENABLE_DX11
-            if (mGamePointSampler) {
-                static_cast<ID3D11SamplerState*>(mGamePointSampler)->Release();
-                mGamePointSampler = nullptr;
-            }
+            delete mGameScaling;
+            mGameScaling = nullptr;
 #endif
             ImGui_ImplDX11_Shutdown();
             break;
@@ -434,19 +490,32 @@ void Fast3dGui::DrawGame() {
     if (fb) {
         ImGui::SetCursorPos(pos);
 #ifdef ENABLE_DX11
-        auto cvars = Ship::Context::GetRawInstance()->GetConsoleVariables();
-        if (mImpl.Backend == WindowBackend::FAST3D_DXGI_DX11 && mGamePointSampler &&
-            (cvars->GetInteger(CVAR_LOW_RES_MODE, 0) == 1 ||
-             (cvars->GetInteger(CVAR_PREFIX_ADVANCED_RESOLUTION ".Enabled", 0) &&
-              cvars->GetInteger(CVAR_PREFIX_ADVANCED_RESOLUTION ".PixelPerfectMode", 0)))) {
+        if (mImpl.Backend == WindowBackend::FAST3D_DXGI_DX11 && mGameScaling) {
+            auto cvars = Ship::Context::GetRawInstance()->GetConsoleVariables();
+            mGameScaling->sharpness = static_cast<float>(std::clamp(
+                cvars->GetInteger(CVAR_PREFIX_ADVANCED_RESOLUTION ".OutputSharpness", 4), 1, 10));
             auto* drawList = ImGui::GetWindowDrawList();
             drawList->AddCallback([](const ImDrawList*, const ImDrawCmd* cmd) {
                 const auto* gui = static_cast<const Fast3dGui*>(cmd->UserCallbackData);
-                auto* sampler = static_cast<ID3D11SamplerState*>(gui->mGamePointSampler);
+                auto& scaling = *gui->mGameScaling;
                 auto* context = static_cast<ID3D11DeviceContext*>(gui->mImpl.Dx11.DeviceContext);
-                context->PSSetSamplers(0, 1, &sampler);
+                if (scaling.uploadedSharpness != scaling.sharpness) {
+                    const float parameters[4] = {scaling.sharpness};
+                    context->UpdateSubresource(scaling.parameters.Get(), 0, nullptr, parameters, 0, 0);
+                    scaling.uploadedSharpness = scaling.sharpness;
+                }
+                // Fast3D owns slots 0 through 2. The output pass uses the last slot.
+                context->PSSetConstantBuffers(13, 1, scaling.parameters.GetAddressOf());
+                context->PSSetSamplers(0, 1, scaling.sampler.GetAddressOf());
+                context->PSSetShader(scaling.shader.Get(), nullptr, 0);
             }, this);
             ImGui::Image(reinterpret_cast<ImTextureID>(fb), size);
+            drawList->AddCallback([](const ImDrawList*, const ImDrawCmd* cmd) {
+                const auto* gui = static_cast<const Fast3dGui*>(cmd->UserCallbackData);
+                auto* context = static_cast<ID3D11DeviceContext*>(gui->mImpl.Dx11.DeviceContext);
+                ID3D11Buffer* buffer = nullptr;
+                context->PSSetConstantBuffers(13, 1, &buffer);
+            }, this);
             drawList->AddCallback(ImDrawCallback_ResetRenderState, nullptr);
         } else
 #endif

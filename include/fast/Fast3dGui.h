@@ -14,6 +14,9 @@
 
 namespace Fast {
 class Interpreter;
+#ifdef ENABLE_DX11
+struct GameScalingDX11;
+#endif
 
 /**
  * @brief Backend-specific data required to initialise the ImGui rendering context.
@@ -173,7 +176,7 @@ class Fast3dGui : public Ship::Gui {
     int16_t GetIntegerScaleFactor();
 
 #ifdef ENABLE_DX11
-    void* mGamePointSampler = nullptr;
+    GameScalingDX11* mGameScaling = nullptr;
 #endif
 
     std::unordered_map<std::string, Ship::GuiTextureMetadata> mGuiTextures; ///< Cached GPU texture registry.
