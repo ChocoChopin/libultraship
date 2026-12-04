@@ -30,6 +30,7 @@
 #endif
 
 #if defined(ENABLE_DX11) || defined(ENABLE_DX12)
+#include <d3d11.h>
 #include <imgui_impl_dx11.h>
 #include <imgui_impl_win32.h>
 
@@ -163,10 +164,19 @@ void Fast3dGui::ImGuiBackendInit() {
 #endif
 
 #ifdef ENABLE_DX11
-        case WindowBackend::FAST3D_DXGI_DX11:
-            ImGui_ImplDX11_Init(static_cast<ID3D11Device*>(mImpl.Dx11.Device),
-                                static_cast<ID3D11DeviceContext*>(mImpl.Dx11.DeviceContext));
+        case WindowBackend::FAST3D_DXGI_DX11: {
+            auto* device = static_cast<ID3D11Device*>(mImpl.Dx11.Device);
+            ImGui_ImplDX11_Init(device, static_cast<ID3D11DeviceContext*>(mImpl.Dx11.DeviceContext));
+            D3D11_SAMPLER_DESC desc{};
+            desc.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+            desc.AddressU = desc.AddressV = desc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+            desc.ComparisonFunc = D3D11_COMPARISON_NEVER;
+            desc.MaxAnisotropy = 1;
+            desc.MaxLOD = D3D11_FLOAT32_MAX;
+            ID3D11SamplerState* sampler = nullptr;
+            if (SUCCEEDED(device->CreateSamplerState(&desc, &sampler))) mGamePointSampler = sampler;
             break;
+        }
 #endif
         default:
             break;
@@ -187,6 +197,12 @@ void Fast3dGui::ImGuiBackendShutdown() {
 #endif
 #if defined(ENABLE_DX11) || defined(ENABLE_DX12)
         case WindowBackend::FAST3D_DXGI_DX11:
+#ifdef ENABLE_DX11
+            if (mGamePointSampler) {
+                static_cast<ID3D11SamplerState*>(mGamePointSampler)->Release();
+                mGamePointSampler = nullptr;
+            }
+#endif
             ImGui_ImplDX11_Shutdown();
             break;
 #endif
@@ -417,7 +433,26 @@ void Fast3dGui::DrawGame() {
     uintptr_t fb = Ship::Context::GetRawInstance()->GetWindow()->GetGfxFrameBuffer();
     if (fb) {
         ImGui::SetCursorPos(pos);
-        ImGui::Image(reinterpret_cast<ImTextureID>(fb), size);
+#ifdef ENABLE_DX11
+        auto cvars = Ship::Context::GetRawInstance()->GetConsoleVariables();
+        if (mImpl.Backend == WindowBackend::FAST3D_DXGI_DX11 && mGamePointSampler &&
+            (cvars->GetInteger(CVAR_LOW_RES_MODE, 0) == 1 ||
+             (cvars->GetInteger(CVAR_PREFIX_ADVANCED_RESOLUTION ".Enabled", 0) &&
+              cvars->GetInteger(CVAR_PREFIX_ADVANCED_RESOLUTION ".PixelPerfectMode", 0)))) {
+            auto* drawList = ImGui::GetWindowDrawList();
+            drawList->AddCallback([](const ImDrawList*, const ImDrawCmd* cmd) {
+                const auto* gui = static_cast<const Fast3dGui*>(cmd->UserCallbackData);
+                auto* sampler = static_cast<ID3D11SamplerState*>(gui->mGamePointSampler);
+                auto* context = static_cast<ID3D11DeviceContext*>(gui->mImpl.Dx11.DeviceContext);
+                context->PSSetSamplers(0, 1, &sampler);
+            }, this);
+            ImGui::Image(reinterpret_cast<ImTextureID>(fb), size);
+            drawList->AddCallback(ImDrawCallback_ResetRenderState, nullptr);
+        } else
+#endif
+        {
+            ImGui::Image(reinterpret_cast<ImTextureID>(fb), size);
+        }
     }
 
     ImGui::End();

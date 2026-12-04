@@ -172,6 +172,10 @@ class Fast3dGui : public Ship::Gui {
      */
     int16_t GetIntegerScaleFactor();
 
+#ifdef ENABLE_DX11
+    void* mGamePointSampler = nullptr;
+#endif
+
     std::unordered_map<std::string, Ship::GuiTextureMetadata> mGuiTextures; ///< Cached GPU texture registry.
 };
 } // namespace Fast
