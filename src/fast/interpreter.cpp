@@ -5092,6 +5092,7 @@ bool Interpreter::IsFrameReady() {
 }
 
 bool Interpreter::ViewportMatchesRendererResolution() {
+    if (mGameOutputHeight && mGameOutputHeight != mCurDimensions.height) return false;
 #ifdef __APPLE__
     // Always treat the viewport as not matching the render resolution on mac
     // to avoid issues with retina scaling.

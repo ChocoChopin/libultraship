@@ -1,5 +1,8 @@
 #include "fast/Fast3dGui.h"
 
+#include <algorithm>
+#include <cmath>
+
 #include "fast/Fast3dWindow.h"
 #include "ship/Context.h"
 #include "ship/config/ConsoleVariable.h"
@@ -30,7 +33,6 @@
 #endif
 
 #if defined(ENABLE_DX11) || defined(ENABLE_DX12)
-#include <algorithm>
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
@@ -48,6 +50,11 @@ struct GameScalingDX11 {
     Microsoft::WRL::ComPtr<ID3D11PixelShader> shader;
     Microsoft::WRL::ComPtr<ID3D11Buffer> parameters;
     Microsoft::WRL::ComPtr<ID3D11SamplerState> sampler;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> resizeShader;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> outputImage;
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> outputWrite;
+    uint32_t outputWidth = 0;
+    uint32_t outputHeight = 0;
     float sharpness = 4.0f;
     float uploadedSharpness = 0.0f;
 
@@ -77,6 +84,50 @@ struct GameScalingDX11 {
         Microsoft::WRL::ComPtr<ID3DBlob> program;
         const HRESULT result = compile ? compile(source, sizeof(source) - 1, "Sharp Bilinear", nullptr,
             nullptr, "main", "ps_4_0", 0, 0, program.GetAddressOf(), nullptr) : E_FAIL;
+        if (compile && device->GetFeatureLevel() >= D3D_FEATURE_LEVEL_11_0) {
+            // Integrate each output pixel over its source footprint. Fractional
+            // coverage at the edges also handles noninteger scale ratios.
+            static constexpr char resizeSource[] = R"HLSL(
+                Texture2D<float4> sourceImage : register(t0);
+                RWTexture2D<float4> outputImage : register(u0);
+
+                [numthreads(8, 8, 1)]
+                void main(uint3 thread : SV_DispatchThreadID) {
+                    uint2 sourceSize, outputSize;
+                    sourceImage.GetDimensions(sourceSize.x, sourceSize.y);
+                    outputImage.GetDimensions(outputSize.x, outputSize.y);
+                    if (any(thread.xy >= outputSize)) return;
+
+                    float2 ratio = float2(sourceSize) / outputSize;
+                    float2 center = (thread.xy + 0.5) * ratio;
+                    // A one-texel footprint gives bilinear sampling on axes
+                    // that grow. Shrinking axes average all covered texels.
+                    float2 footprint = max(ratio, 1.0);
+                    float2 low = center - footprint * 0.5;
+                    float2 high = center + footprint * 0.5;
+                    int2 first = int2(floor(low));
+                    int2 end = int2(ceil(high));
+                    int2 lastSource = int2(sourceSize) - 1;
+                    float4 sum = 0;
+                    for (int y = first.y; y < end.y; ++y) {
+                        float weightY = min(high.y, y + 1.0) - max(low.y, float(y));
+                        for (int x = first.x; x < end.x; ++x) {
+                            float weightX = min(high.x, x + 1.0) - max(low.x, float(x));
+                            int2 samplePos = clamp(int2(x, y), int2(0, 0), lastSource);
+                            sum += sourceImage.Load(int3(samplePos, 0)) * (weightX * weightY);
+                        }
+                    }
+                    outputImage[thread.xy] = sum / (footprint.x * footprint.y);
+                }
+            )HLSL";
+            Microsoft::WRL::ComPtr<ID3DBlob> resizeProgram;
+            if (FAILED(compile(resizeSource, sizeof(resizeSource) - 1, "Game Output Resize", nullptr, nullptr,
+                               "main", "cs_5_0", 0, 0, resizeProgram.GetAddressOf(), nullptr)) ||
+                FAILED(device->CreateComputeShader(resizeProgram->GetBufferPointer(), resizeProgram->GetBufferSize(),
+                                                   nullptr, resizeShader.GetAddressOf()))) {
+                SPDLOG_WARN("Could not initialize DirectX 11 game output resizing");
+            }
+        }
         FreeLibrary(compiler);
         if (FAILED(result) || FAILED(device->CreatePixelShader(program->GetBufferPointer(), program->GetBufferSize(),
                                                                nullptr, shader.GetAddressOf()))) return false;
@@ -94,6 +145,52 @@ struct GameScalingDX11 {
         desc.MaxAnisotropy = 1;
         desc.MaxLOD = D3D11_FLOAT32_MAX;
         return SUCCEEDED(device->CreateSamplerState(&desc, sampler.GetAddressOf()));
+    }
+
+    ID3D11ShaderResourceView* Resize(ID3D11Device* device, ID3D11DeviceContext* context,
+                                    ID3D11ShaderResourceView* source, uint32_t width, uint32_t height) {
+        if (width != outputWidth || height != outputHeight) {
+            D3D11_TEXTURE2D_DESC desc{};
+            desc.Width = width;
+            desc.Height = height;
+            desc.MipLevels = 1;
+            desc.ArraySize = 1;
+            desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            desc.SampleDesc.Count = 1;
+            desc.Usage = D3D11_USAGE_DEFAULT;
+            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+            Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+            Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> image;
+            Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> write;
+            if (FAILED(device->CreateTexture2D(&desc, nullptr, texture.GetAddressOf())) ||
+                FAILED(device->CreateShaderResourceView(texture.Get(), nullptr, image.GetAddressOf())) ||
+                FAILED(device->CreateUnorderedAccessView(texture.Get(), nullptr, write.GetAddressOf()))) {
+                return nullptr;
+            }
+            outputImage = std::move(image);
+            outputWrite = std::move(write);
+            outputWidth = width;
+            outputHeight = height;
+            Microsoft::WRL::ComPtr<ID3D11Resource> resource;
+            source->GetResource(resource.GetAddressOf());
+            Microsoft::WRL::ComPtr<ID3D11Texture2D> inputTexture;
+            if (SUCCEEDED(resource.As(&inputTexture))) {
+                D3D11_TEXTURE2D_DESC input{};
+                inputTexture->GetDesc(&input);
+                SPDLOG_INFO("Resizing game output from {}x{} to {}x{}", input.Width, input.Height, width, height);
+            }
+        }
+
+        context->CSSetShader(resizeShader.Get(), nullptr, 0);
+        context->CSSetShaderResources(0, 1, &source);
+        context->CSSetUnorderedAccessViews(0, 1, outputWrite.GetAddressOf(), nullptr);
+        context->Dispatch((width + 7) / 8, (height + 7) / 8, 1);
+        ID3D11ShaderResourceView* noSource = nullptr;
+        ID3D11UnorderedAccessView* noOutput = nullptr;
+        context->CSSetUnorderedAccessViews(0, 1, &noOutput, nullptr);
+        context->CSSetShaderResources(0, 1, &noSource);
+        context->CSSetShader(nullptr, nullptr, 0);
+        return outputImage.Get();
     }
 };
 #endif
@@ -428,7 +525,29 @@ void Fast3dGui::CalculateGameViewport() {
         }
     }
 
+    const auto outputHeight = GetFixedOutputHeight();
+    const auto renderWidth = interpreter->mCurDimensions.width;
+    const auto renderHeight = interpreter->mCurDimensions.height;
+    interpreter->mGameOutputWidth = 0;
+    interpreter->mGameOutputHeight = 0;
+    if (outputHeight && renderWidth && renderHeight) {
+        interpreter->mGameOutputHeight = outputHeight;
+        interpreter->mGameOutputWidth = std::clamp(
+            static_cast<uint32_t>(std::lround(static_cast<double>(renderWidth) * outputHeight / renderHeight)),
+            1u, 8192u);
+    }
     ImGui::End();
+}
+
+uint32_t Fast3dGui::GetFixedOutputHeight() const {
+#ifdef ENABLE_DX11
+    if (mImpl.Backend == WindowBackend::FAST3D_DXGI_DX11 && mGameScaling && mGameScaling->resizeShader) {
+        const int height = Ship::Context::GetRawInstance()->GetConsoleVariables()->GetInteger(
+            CVAR_PREFIX_ADVANCED_RESOLUTION ".OutputHeight", 0);
+        if (height > 0) return std::clamp(height, 120, 2160);
+    }
+#endif
+    return 0;
 }
 
 void Fast3dGui::DrawGame() {
@@ -449,6 +568,22 @@ void Fast3dGui::DrawGame() {
     ImVec2 size = ImGui::GetContentRegionAvail();
     ImVec2 pos = ImVec2(0, 0);
     const auto interpreter = mInterpreter.lock().get();
+    uint32_t outputWidth = interpreter->mCurDimensions.width;
+    uint32_t outputHeight = interpreter->mCurDimensions.height;
+    uintptr_t fb = Ship::Context::GetRawInstance()->GetWindow()->GetGfxFrameBuffer();
+#ifdef ENABLE_DX11
+    if (fb && interpreter->mGameOutputHeight && interpreter->mGameOutputHeight != outputHeight) {
+        auto* image = mGameScaling->Resize(static_cast<ID3D11Device*>(mImpl.Dx11.Device),
+            static_cast<ID3D11DeviceContext*>(mImpl.Dx11.DeviceContext),
+            reinterpret_cast<ID3D11ShaderResourceView*>(fb), interpreter->mGameOutputWidth,
+            interpreter->mGameOutputHeight);
+        if (image) {
+            fb = reinterpret_cast<uintptr_t>(image);
+            outputWidth = interpreter->mGameOutputWidth;
+            outputHeight = interpreter->mGameOutputHeight;
+        }
+    }
+#endif
 
     if (Ship::Context::GetRawInstance()->GetConsoleVariables()->GetInteger(CVAR_LOW_RES_MODE, 0) ==
         1) { // N64 Mode takes priority
@@ -478,15 +613,14 @@ void Fast3dGui::DrawGame() {
                 size = ImVec2(sWdth, sHght);
             }
         } else { // in pixel perfect mode it's much easier
-            const int factor = GetIntegerScaleFactor();
-            float sPosX = floor(size.x / 2.0f - (interpreter->mCurDimensions.width * factor) / 2.0f);
-            float sPosY = floor(size.y / 2.0f - (interpreter->mCurDimensions.height * factor) / 2.0f);
+            const int factor = GetIntegerScaleFactor(outputWidth, outputHeight);
+            float sPosX = floor(size.x / 2.0f - (outputWidth * factor) / 2.0f);
+            float sPosY = floor(size.y / 2.0f - (outputHeight * factor) / 2.0f);
             pos = ImVec2(sPosX, sPosY);
-            size = ImVec2(float(interpreter->mCurDimensions.width) * factor,
-                          float(interpreter->mCurDimensions.height) * factor);
+            size = ImVec2(float(outputWidth) * factor,
+                          float(outputHeight) * factor);
         }
     }
-    uintptr_t fb = Ship::Context::GetRawInstance()->GetWindow()->GetGfxFrameBuffer();
     if (fb) {
         ImGui::SetCursorPos(pos);
 #ifdef ENABLE_DX11
@@ -587,7 +721,7 @@ void Fast3dGui::ApplyResolutionChanges() {
     // centring the image is done in Fast3dGui::DrawGame().
 }
 
-int16_t Fast3dGui::GetIntegerScaleFactor() {
+int16_t Fast3dGui::GetIntegerScaleFactor(uint32_t width, uint32_t height) {
     const auto interpreter = mInterpreter.lock().get();
     if (!Ship::Context::GetRawInstance()->GetConsoleVariables()->GetInteger(
             CVAR_PREFIX_ADVANCED_RESOLUTION ".IntegerScale.FitAutomatically", 0)) {
@@ -597,13 +731,13 @@ int16_t Fast3dGui::GetIntegerScaleFactor() {
         if (Ship::Context::GetRawInstance()->GetConsoleVariables()->GetInteger(
                 CVAR_PREFIX_ADVANCED_RESOLUTION ".IntegerScale.NeverExceedBounds", 1)) {
             if (((float)interpreter->mGameWindowViewport.height / interpreter->mGameWindowViewport.width) <
-                ((float)interpreter->mCurDimensions.height / interpreter->mCurDimensions.width)) {
-                if ((uint32_t)factor > interpreter->mGameWindowViewport.height / interpreter->mCurDimensions.height) {
-                    factor = interpreter->mGameWindowViewport.height / interpreter->mCurDimensions.height;
+                ((float)height / width)) {
+                if ((uint32_t)factor > interpreter->mGameWindowViewport.height / height) {
+                    factor = interpreter->mGameWindowViewport.height / height;
                 }
             } else {
-                if ((uint32_t)factor > interpreter->mGameWindowViewport.width / interpreter->mCurDimensions.width) {
-                    factor = interpreter->mGameWindowViewport.width / interpreter->mCurDimensions.width;
+                if ((uint32_t)factor > interpreter->mGameWindowViewport.width / width) {
+                    factor = interpreter->mGameWindowViewport.width / width;
                 }
             }
         }
@@ -616,10 +750,10 @@ int16_t Fast3dGui::GetIntegerScaleFactor() {
         int16_t factor = 1;
 
         if (((float)interpreter->mGameWindowViewport.height / interpreter->mGameWindowViewport.width) <
-            ((float)interpreter->mCurDimensions.height / interpreter->mCurDimensions.width)) {
-            factor = interpreter->mGameWindowViewport.height / interpreter->mCurDimensions.height;
+            ((float)height / width)) {
+            factor = interpreter->mGameWindowViewport.height / height;
         } else {
-            factor = interpreter->mGameWindowViewport.width / interpreter->mCurDimensions.width;
+            factor = interpreter->mGameWindowViewport.width / width;
         }
 
         factor += Ship::Context::GetRawInstance()->GetConsoleVariables()->GetInteger(

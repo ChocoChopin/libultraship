@@ -173,7 +173,8 @@ class Fast3dGui : public Ship::Gui {
      * @brief Returns the integer scaling factor applied to the game viewport.
      * @return Scaling multiplier (1 = native, 2 = 2×, etc.).
      */
-    int16_t GetIntegerScaleFactor();
+    int16_t GetIntegerScaleFactor(uint32_t width, uint32_t height);
+    uint32_t GetFixedOutputHeight() const;
 
 #ifdef ENABLE_DX11
     GameScalingDX11* mGameScaling = nullptr;
